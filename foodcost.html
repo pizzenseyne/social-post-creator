@@ -1982,7 +1982,9 @@ async function importInvoiceItems() {
       body: JSON.stringify({
         name: item.name,
         unit: item.unit || 'kg',
-        purchase_price: item.unit_price,
+        // unit_price est le prix par unité (ex. 4,34 €/kg) : le prix payé
+        // est donc unit_price × quantité, pour que prix ÷ quantité = coût unitaire.
+        purchase_price: item.unit_price * (item.quantity || 1),
         purchase_quantity: item.quantity || 1,
         category: item.category || 'Autre',
         waste_pct: 0,
