@@ -7,6 +7,7 @@ import os
 import json
 import httpx
 import base64
+import io
 from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
@@ -792,72 +793,208 @@ Règles :
 - Si un article n'est clairement pas un ingrédient alimentaire, ignore-le"""
 
 
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+INVOICE_UNITS = ("kg", "g", "L", "cl", "pcs", "boite", "sachet")
+INVOICE_MAX_BYTES = 30 * 1024 * 1024   # au-delà, OpenAI refuse le fichier
+IMAGE_MAX_SIDE = 2048                  # OpenAI réduit de toute façon à 2048 px
+
+
+def _sniff_kind(content: bytes, mime: str, filename: str) -> str | None:
+    """Type réel du fichier, d'après ses premiers octets (le navigateur
+    envoie parfois un type vide, 'image/jpg' ou 'application/octet-stream')."""
+    head = content[:32]
+    if b"%PDF" in content[:1024]:
+        return "pdf"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith(b"\x89PNG"):
+        return "png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis"):
+        return "heic"
+    ext = (filename or "").lower().rsplit(".", 1)[-1]
+    mime = (mime or "").lower()
+    if ext in ("heic", "heif") or mime in ("image/heic", "image/heif"):
+        return "heic"
+    return None
+
+
+def _prepare_image(content: bytes, kind: str) -> tuple[str, bytes]:
+    """Remet la photo à l'endroit, la réduit et la convertit en JPEG.
+    Les photos de téléphone (HEIC d'iPhone, 12 Mpx…) passent ainsi sans erreur."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        Image = None
+    if Image is None:
+        if kind == "heic":
+            raise HTTPException(400, "Photo HEIC (iPhone) : relancez LANCER.bat pour installer la conversion, ou envoyez la photo en JPG.")
+        return f"image/{kind}", content
+
+    if kind == "heic":
+        try:
+            from pillow_heif import register_heif_opener
+            register_heif_opener()
+        except ImportError:
+            raise HTTPException(400, "Photo HEIC (iPhone) : relancez LANCER.bat pour installer la conversion, ou envoyez la photo en JPG.")
+    try:
+        img = Image.open(io.BytesIO(content))
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=90)
+        return "image/jpeg", out.getvalue()
+    except Exception:
+        raise HTTPException(400, "Impossible de lire cette photo. Reprenez-la en JPG ou PNG.")
+
+
+def _pdf_text(content: bytes) -> str:
+    """Texte d'un PDF numérique. Renvoie '' si le PDF est un scan ou illisible :
+    il est alors envoyé tel quel à l'IA, qui lit aussi les pages scannées."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(content))
+        if reader.is_encrypted:
+            # Beaucoup de factures (dont METRO) sont « protégées » sans mot de passe
+            # d'ouverture : on les ouvre avec le mot de passe vide.
+            reader.decrypt("")
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception:
+        return ""
+
+
+def _openai_error(resp: httpx.Response) -> HTTPException:
+    try:
+        err = resp.json().get("error") or {}
+    except Exception:
+        err = {}
+    code = err.get("code") or ""
+    detail = err.get("message") or resp.text[:200]
+    if resp.status_code == 401:
+        return HTTPException(400, "Clé API OpenAI invalide ou supprimée — créez une nouvelle clé sur platform.openai.com/api-keys et collez-la dans Paramètres.")
+    if resp.status_code == 429:
+        if code == "insufficient_quota":
+            return HTTPException(402, "Crédit OpenAI épuisé — ajoutez des crédits sur platform.openai.com/settings/billing")
+        return HTTPException(429, "OpenAI reçoit trop de demandes — réessayez dans une minute.")
+    if resp.status_code == 403:
+        return HTTPException(400, f"OpenAI refuse l'accès avec cette clé : {detail}")
+    if resp.status_code >= 500:
+        return HTTPException(502, "OpenAI est momentanément indisponible — réessayez dans quelques minutes.")
+    return HTTPException(400, f"OpenAI a refusé la facture : {detail}")
+
+
+async def _ask_openai(api_key: str, model: str, content) -> dict:
+    payload = {
+        "model": model,
+        "max_tokens": 16000,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": content}],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15)) as client:
+            resp = await client.post(
+                OPENAI_CHAT_URL,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=payload,
+            )
+    except httpx.TimeoutException:
+        raise HTTPException(504, "OpenAI n'a pas répondu à temps — réessayez (une facture de plusieurs pages peut être longue à lire).")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Impossible de joindre OpenAI — vérifiez la connexion internet du PC.")
+    if resp.status_code != 200:
+        raise _openai_error(resp)
+
+    choice = resp.json()["choices"][0]
+    text = (choice.get("message", {}).get("content") or "").strip()
+    if choice.get("finish_reason") == "length":
+        raise HTTPException(502, "La facture est trop longue pour être lue en une fois — importez-la en plusieurs parties (une page à la fois).")
+    if "```" in text:
+        text = text.split("```json")[-1] if "```json" in text else text.split("```")[1]
+        text = text.split("```")[0]
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        return json.loads(text[start:end + 1])
+    except Exception:
+        raise HTTPException(502, "L'IA n'a pas renvoyé de résultat lisible — réessayez.")
+
+
+def _to_float(v) -> float:
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).replace("€", "").replace(",", ".").strip())
+    except Exception:
+        return 0.0
+
+
+def _clean_invoice(data: dict) -> dict:
+    items = []
+    for it in data.get("items") or []:
+        if not isinstance(it, dict) or not str(it.get("name") or "").strip():
+            continue
+        unit = str(it.get("unit") or "kg").strip()
+        unit = {"l": "L", "litre": "L", "pc": "pcs", "piece": "pcs", "pièce": "pcs", "u": "pcs"}.get(unit.lower(), unit)
+        items.append({
+            "name": str(it["name"]).strip(),
+            "quantity": _to_float(it.get("quantity")) or 1.0,
+            "unit": unit if unit in INVOICE_UNITS else "kg",
+            "unit_price": _to_float(it.get("unit_price")),
+            "category": it.get("category") or "Autre",
+        })
+    return {"supplier": data.get("supplier") or None, "date": data.get("date") or None, "items": items}
+
+
 @app.post("/api/fc/analyze-invoice")
 async def analyze_invoice(file: UploadFile = File(...)):
     db = get_db()
     settings_rows = db.execute("SELECT key, value FROM fc_settings").fetchall()
     db.close()
     cfg = {r["key"]: r["value"] for r in settings_rows}
-    api_openai = cfg.get("api_openai", "") or os.getenv("OPENAI_API_KEY", "")
+    api_openai = (cfg.get("api_openai", "") or os.getenv("OPENAI_API_KEY", "")).strip()
     if not api_openai:
         raise HTTPException(400, "Clé API OpenAI manquante — ajoutez-la dans Paramètres")
 
     content = await file.read()
-    mime = file.content_type or ""
-    is_pdf = mime == "application/pdf" or (file.filename or "").lower().endswith(".pdf")
+    if not content:
+        raise HTTPException(400, "Le fichier est vide.")
+    if len(content) > INVOICE_MAX_BYTES:
+        raise HTTPException(400, "Fichier trop lourd (plus de 30 Mo). Envoyez une photo ou un PDF plus léger.")
+
+    kind = _sniff_kind(content, file.content_type, file.filename)
 
     try:
-        if is_pdf:
-            try:
-                from pypdf import PdfReader
-                import io
-                reader = PdfReader(io.BytesIO(content))
-                pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-            except ImportError:
-                raise HTTPException(400, "pypdf non installé — relancez LANCER.bat pour mettre à jour les dépendances")
-            except Exception as e:
-                raise HTTPException(400, f"Impossible de lire ce PDF : {e}")
-
-            if not pdf_text.strip():
-                raise HTTPException(400, "Ce PDF ne contient pas de texte lisible (scan). Prenez une photo JPG/PNG de la facture.")
-
-            async with httpx.AsyncClient(timeout=60) as client:
-                resp = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {api_openai}", "Content-Type": "application/json"},
-                    json={"model": "gpt-4o-mini", "max_tokens": 2000,
-                          "messages": [{"role": "user", "content": f"{INVOICE_PROMPT}\n\nVoici le texte extrait de la facture :\n\n{pdf_text}"}]}
-                )
-            if resp.status_code == 429:
-                raise HTTPException(402, "Quota OpenAI dépassé — ajoutez des crédits sur platform.openai.com/settings/billing")
-            resp.raise_for_status()
-
+        if kind == "pdf":
+            pdf_text = _pdf_text(content)
+            if len(pdf_text.strip()) >= 30:
+                # PDF numérique (METRO, Transgourmet…) : on envoie le texte, rapide et peu cher.
+                data = await _ask_openai(api_openai, "gpt-4o-mini",
+                                         f"{INVOICE_PROMPT}\n\nVoici le texte extrait de la facture :\n\n{pdf_text}")
+            else:
+                # PDF scanné ou protégé : l'IA lit directement les pages.
+                pdf_b64 = base64.b64encode(content).decode()
+                data = await _ask_openai(api_openai, "gpt-4o", [
+                    {"type": "file", "file": {"filename": file.filename or "facture.pdf",
+                                              "file_data": f"data:application/pdf;base64,{pdf_b64}"}},
+                    {"type": "text", "text": INVOICE_PROMPT},
+                ])
+        elif kind in ("jpeg", "png", "webp", "gif", "heic"):
+            mime, img = _prepare_image(content, kind)
+            img_b64 = base64.b64encode(img).decode()
+            data = await _ask_openai(api_openai, "gpt-4o", [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}", "detail": "high"}},
+                {"type": "text", "text": INVOICE_PROMPT},
+            ])
         else:
-            if mime not in ("image/jpeg", "image/png", "image/webp"):
-                raise HTTPException(400, "Format non supporté. Envoyez un PDF ou une image JPG/PNG.")
-            img_b64 = base64.b64encode(content).decode()
-            async with httpx.AsyncClient(timeout=60) as client:
-                resp = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {api_openai}", "Content-Type": "application/json"},
-                    json={"model": "gpt-4o", "max_tokens": 2000,
-                          "messages": [{"role": "user", "content": [
-                              {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}", "detail": "high"}},
-                              {"type": "text", "text": INVOICE_PROMPT}
-                          ]}]}
-                )
-            if resp.status_code == 429:
-                raise HTTPException(402, "Quota OpenAI dépassé — ajoutez des crédits sur platform.openai.com/settings/billing")
-            resp.raise_for_status()
+            raise HTTPException(400, "Format non supporté. Envoyez un PDF ou une photo (JPG, PNG, HEIC).")
 
-        text = resp.json()["choices"][0]["message"]["content"].strip()
-        if "```json" in text:
-            text = text.split("```json")[1].split("```")[0].strip()
-        elif "```" in text:
-            text = text.split("```")[1].split("```")[0].strip()
-        return json.loads(text)
+        return _clean_invoice(data)
 
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(500, f"Erreur inattendue : {e}")
+        raise HTTPException(500, f"Erreur inattendue ({type(e).__name__}) : {e}")
