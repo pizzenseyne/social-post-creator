@@ -293,7 +293,7 @@
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <label class="btn btn-secondary" style="cursor:pointer;display:flex;align-items:center;gap:6px;">
           📄 Importer une facture
-          <input type="file" id="invoice-file" accept="image/*,.pdf" style="display:none;" onchange="analyzeInvoice(this)">
+          <input type="file" id="invoice-file" accept="image/*,.pdf,.heic,.heif,application/pdf" style="display:none;" onchange="analyzeInvoice(this)">
         </label>
         <button class="btn btn-primary" onclick="openIngModal()">+ Nouvel ingrédient</button>
       </div>
@@ -1903,7 +1903,7 @@ async function analyzeInvoice(input) {
     const r = await fetch('/api/fc/analyze-invoice', {method:'POST', body: form});
     if (!r.ok) {
       const err = await r.json().catch(() => ({}));
-      throw new Error(err.detail || 'Erreur serveur');
+      throw new Error(err.detail || `Erreur serveur (${r.status})`);
     }
     const data = await r.json();
 
@@ -1915,16 +1915,20 @@ async function analyzeInvoice(input) {
 
     const tbody = document.getElementById('invoice-items-table');
     tbody.innerHTML = '';
+    const esc = v => String(v ?? '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    if (!(data.items || []).length) {
+      alertEl.innerHTML = '<div class="alert alert-error">Aucun article trouvé sur cette facture. Essayez une photo plus nette, bien à plat et éclairée.</div>';
+    }
     (data.items || []).forEach((item, i) => {
-      const unitOpts = INVOICE_UNITS.map(u => `<option value="${u}"${u===item.unit?' selected':''}>${u}</option>`).join('');
-      const catOpts  = INVOICE_CATS.map(c => `<option value="${c}"${c===item.category?' selected':''}>${c}</option>`).join('');
+      const unitOpts = INVOICE_UNITS.map(u => `<option value="${esc(u)}"${u===item.unit?' selected':''}>${esc(u)}</option>`).join('');
+      const catOpts  = INVOICE_CATS.map(c => `<option value="${esc(c)}"${c===item.category?' selected':''}>${esc(c)}</option>`).join('');
       tbody.innerHTML += `<tr id="inv-row-${i}">
         <td><input type="checkbox" class="inv-check" data-i="${i}" checked style="width:16px;height:16px;accent-color:var(--red);cursor:pointer;"></td>
-        <td><input type="text" value="${item.name}" data-field="name" data-i="${i}" class="inv-input" style="min-width:160px;"></td>
+        <td><input type="text" value="${esc(item.name)}" data-field="name" data-i="${i}" class="inv-input" style="min-width:160px;"></td>
         <td><select data-field="category" data-i="${i}" class="inv-input" style="min-width:140px;">${catOpts}</select></td>
-        <td><input type="number" value="${item.quantity}" min="0" step="any" data-field="quantity" data-i="${i}" class="inv-input" style="width:70px;"></td>
+        <td><input type="number" value="${esc(item.quantity)}" min="0" step="any" data-field="quantity" data-i="${i}" class="inv-input" style="width:70px;"></td>
         <td><select data-field="unit" data-i="${i}" class="inv-input" style="width:70px;">${unitOpts}</select></td>
-        <td><input type="number" value="${item.unit_price}" min="0" step="any" data-field="unit_price" data-i="${i}" class="inv-input" style="width:80px;"> €</td>
+        <td><input type="number" value="${esc(item.unit_price)}" min="0" step="any" data-field="unit_price" data-i="${i}" class="inv-input" style="width:80px;"> €</td>
       </tr>`;
     });
 
